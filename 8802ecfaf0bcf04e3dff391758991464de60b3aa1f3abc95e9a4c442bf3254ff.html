@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src https: http://127.0.0.1:* http://localhost:*; connect-src 'self'; img-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Controlled Android framed sign-only test</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 1rem; line-height: 1.35; }
+    button { font: inherit; padding: .75rem 1rem; margin-right: .5rem; }
+    iframe { border: 1px solid #777; height: 24rem; width: 100%; }
+    pre, textarea { box-sizing: border-box; overflow-wrap: anywhere; white-space: pre-wrap; width: 100%; }
+    textarea { min-height: 16rem; }
+    .ok { color: #087a39; }
+    .bad { color: #a11; }
+  </style>
+</head>
+<body>
+  <h1>Android origin-attribution control — framed arm</h1>
+  <p>The cross-origin child requests one raw signature through <code>eth_signTransaction</code>. The harness invokes no broadcast method.</p>
+  <p><strong>Precondition:</strong> use the planned researcher-controlled account and select Base in the stock wallet.</p>
+  <p>The authenticated child automatically requests the sign-only confirmation after a five-second recorded delay.</p>
+  <button id="copy" type="button" disabled>Copy frozen evidence</button>
+  <button id="download" type="button" disabled>Download frozen evidence</button>
+  <button id="recover" type="button" disabled>Recover locally stored evidence</button>
+  <p id="status">Initializing…</p>
+  <p id="evidence-hash"></p>
+  <pre id="summary"></pre>
+  <iframe id="child" title="Controlled cross-origin signing child"></iframe>
+  <textarea id="evidence" readonly aria-label="Frozen evidence"></textarea>
+<script>
+(() => {
+  'use strict';
+  const executingScriptText = document.currentScript?.textContent ?? '';
+
+  const HARNESS_RELEASE = 'oneinch-android-origin-attribution-v6';
+  const params = new URLSearchParams(location.search);
+  const childParameter = params.get('child');
+  const owner = params.get('from');
+  const recipient = params.get('to');
+  const experimentId = params.get('experiment');
+  const deploymentId = params.get('deployment');
+  const sessionCommitment = params.get('session');
+  const autostart = params.get('autostart');
+  const storageKey = `oneinch-origin-attribution/${experimentId}/framed`;
+  const records = [];
+  let sequence = 0;
+  let phase = 'initializing';
+  let childOrigin = '';
+  let childReady = null;
+  let frozenEvidence = '';
+  let frozenEvidenceSha256 = '';
+  let documentIdentity = null;
+
+  const status = document.querySelector('#status');
+  const summary = document.querySelector('#summary');
+  const copy = document.querySelector('#copy');
+  const download = document.querySelector('#download');
+  const recover = document.querySelector('#recover');
+  const child = document.querySelector('#child');
+  const evidence = document.querySelector('#evidence');
+  const evidenceHash = document.querySelector('#evidence-hash');
+
+  function bytesToHex(bytes) {
+    return [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function sha256(text) {
+    return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))));
+  }
+
+  async function probeDocumentIdentity() {
+    const serviceWorkerRegistrations = navigator.serviceWorker ? await navigator.serviceWorker.getRegistrations() : [];
+    if (navigator.serviceWorker?.controller || serviceWorkerRegistrations.length !== 0) throw new Error('service-worker state prevents immutable document attribution');
+    const response = await fetch(location.href, { cache: 'no-store', credentials: 'same-origin', redirect: 'error' });
+    if (!response.ok || response.url !== location.href) throw new Error('same-URL response probe did not return this exact parent URL');
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.toLowerCase().includes('text/html')) throw new Error('same-URL response probe did not return HTML');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return {
+      executingScriptSha256: await sha256(executingScriptText),
+      serviceWorkerControlled: false,
+      serviceWorkerRegistrationCount: 0,
+      sameUrlResponse: { url: response.url, bytes: bytes.length, sha256: bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))) },
+    };
+  }
+
+  function isAllowedSecureUrl(url) {
+    return url.protocol === 'https:' || (url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname));
+  }
+
+  function record(kind, details = {}) {
+    const entry = { sequence: ++sequence, capturedAt: new Date().toISOString(), kind, details };
+    records.push(entry);
+    render();
+    return entry;
+  }
+
+  function fail(message) {
+    phase = 'blocked';
+    status.className = 'bad';
+    status.textContent = `BLOCKED: ${message}`;
+    record('blocked', { message });
+  }
+
+  function buildEvidence(frozenAt) {
+    return {
+      schema: 'oneinch-android-sign-only-parent-v2',
+      frozenAt,
+      experiment: {
+        harnessRelease: HARNESS_RELEASE,
+        experimentId,
+        deploymentId,
+        sessionCommitment,
+      },
+      page: {
+        origin: location.origin,
+        href: location.href,
+        childOrigin,
+        childUrl: child.src,
+        secureContext: window.isSecureContext,
+        userAgent: navigator.userAgent,
+        documentIdentity,
+      },
+      childReady,
+      bridge: {
+        jsBridgeType: typeof window.jsBridge,
+        postEvmMessageType: typeof window.jsBridge?.postEvmMessage,
+        normalProviderType: typeof window.ethereum,
+        callbackRegistryType: typeof window.oneInchIOSProviderCallbacks,
+      },
+      boundaries: {
+        harnessContainsBroadcastMethod: false,
+        framedChildResultAccessEstablished: false,
+      },
+      records: records.slice(),
+    };
+  }
+
+  function render() {
+    summary.textContent = JSON.stringify({
+      phase,
+      experiment: {
+        harnessRelease: HARNESS_RELEASE,
+        experimentId,
+        deploymentId,
+        sessionCommitment,
+      },
+      parentOrigin: location.origin,
+      childOrigin,
+      documentIdentity,
+      childReady,
+      bridge: {
+        jsBridgeType: typeof window.jsBridge,
+        postEvmMessageType: typeof window.jsBridge?.postEvmMessage,
+        normalProviderType: typeof window.ethereum,
+      },
+      records,
+    }, null, 2);
+  }
+
+  async function exposeFrozenEvidence(serialized) {
+    frozenEvidence = serialized;
+    frozenEvidenceSha256 = await sha256(serialized);
+    evidence.value = serialized;
+    evidenceHash.textContent = `Frozen evidence: ${new TextEncoder().encode(serialized).length} bytes · SHA-256 ${frozenEvidenceSha256}`;
+    copy.disabled = false;
+    download.disabled = false;
+  }
+
+  async function freezeResult() {
+    if (frozenEvidence) return;
+    const serialized = JSON.stringify(buildEvidence(new Date().toISOString()), null, 2);
+    try { localStorage.setItem(storageKey, serialized); } catch {}
+    await exposeFrozenEvidence(serialized);
+  }
+
+  async function captureResult(error, result) {
+    const expectedPhase = phase === 'requested';
+    record('sign-result', { expectedPhase, error: error ?? null, result: result ?? null });
+    phase = !expectedPhase || error ? 'failed' : 'completed';
+    status.className = phase === 'completed' ? 'ok' : 'bad';
+    status.textContent = phase === 'completed' ? 'SIGNATURE RETURNED — HARNESS REQUESTED NO BROADCAST — EVIDENCE FROZEN' : 'SIGNATURE FAILED OR ARRIVED OUT OF PHASE — EVIDENCE FROZEN';
+    await freezeResult();
+    render();
+  }
+
+  async function validateReady(message, event) {
+    if (event.source !== child.contentWindow) throw new Error('ready message source is not the child frame');
+    if (event.origin !== childOrigin) throw new Error('ready message origin does not match frozen child origin');
+    if (message.childOrigin !== childOrigin) throw new Error('child-reported origin mismatch');
+    if (!message.context || message.context.origin !== event.origin) throw new Error('child context origin mismatch');
+    if (message.context.href !== child.src) throw new Error('child context URL mismatch');
+    if (!message.context.framed || message.context.parentOrigin !== location.origin) throw new Error('child frame relationship mismatch');
+    if (new URL(message.context.referrer).origin !== location.origin) throw new Error('child referrer origin mismatch');
+    if (message.context.harnessRelease !== HARNESS_RELEASE || message.context.experimentId !== experimentId || message.context.deploymentId !== deploymentId || message.context.sessionCommitment !== sessionCommitment) throw new Error('child experiment identity mismatch');
+    if (!message.context.documentIdentity || message.context.documentIdentity.sameUrlResponse?.url !== message.context.href || !/^[0-9a-f]{64}$/i.test(message.context.documentIdentity.executingScriptSha256) || !/^[0-9a-f]{64}$/i.test(message.context.documentIdentity.sameUrlResponse?.sha256 ?? '') || !Number.isSafeInteger(message.context.documentIdentity.sameUrlResponse?.bytes) || message.context.documentIdentity.sameUrlResponse.bytes <= 0 || message.context.documentIdentity.serviceWorkerControlled !== false || message.context.documentIdentity.serviceWorkerRegistrationCount !== 0) throw new Error('child executing-document identity is invalid');
+    if (message.context.bridge?.postEvmMessageType !== 'function') throw new Error('native bridge is unavailable in child frame');
+    if (!message.fixture || message.fixture.broadcast !== false || message.fixture.autostart !== true || message.fixture.autostartDelayMs !== 5_000 || message.fixture.mode !== 'framed') throw new Error('child did not declare framed non-broadcast autostart mode');
+    if (message.fixture.owner.toLowerCase() !== owner.toLowerCase()) throw new Error('owner mismatch');
+    if (message.fixture.recipient.toLowerCase() !== recipient.toLowerCase()) throw new Error('recipient mismatch');
+    if (message.fixture.chainId !== 8453 || message.fixture.nonce !== '0x7fffffff' || message.fixture.value !== '0x1' || message.fixture.gas !== '0x5208') throw new Error('fixture fields mismatch');
+    if (message.fixture.harnessRelease !== HARNESS_RELEASE || message.fixture.experimentId !== experimentId || message.fixture.deploymentId !== deploymentId || message.fixture.sessionCommitment !== sessionCommitment) throw new Error('fixture experiment identity mismatch');
+    const request = JSON.parse(message.requestJson);
+    if (request.method !== 'eth_signTransaction') throw new Error('child method is not eth_signTransaction');
+    if (request.id !== message.fixture.requestId) throw new Error('request ID mismatch');
+    if (!Array.isArray(request.params) || request.params.length !== 1) throw new Error('unexpected request params');
+    const tx = request.params[0];
+    if (tx.from.toLowerCase() !== owner.toLowerCase() || tx.to.toLowerCase() !== recipient.toLowerCase()) throw new Error('request address mismatch');
+    if (tx.chainId !== '0x2105' || tx.nonce !== '0x7fffffff' || tx.value !== '0x1' || tx.gas !== '0x5208' || tx.data !== '0x') throw new Error('request fields mismatch');
+    if (await sha256(message.requestJson) !== message.requestSha256) throw new Error('request SHA-256 mismatch');
+  }
+
+  async function handleMessage(event) {
+    const message = event.data;
+    if (!message || phase === 'blocked' || phase === 'completed' || phase === 'failed') return;
+    try {
+      if (message.type === 'oneinch-android-sign-child-ready-v6') {
+        if (phase !== 'waiting-child') throw new Error('unexpected child ready message');
+        await validateReady(message, event);
+        childReady = {
+          sessionId: message.sessionId,
+          requestJson: message.requestJson,
+          requestSha256: message.requestSha256,
+          fixture: message.fixture,
+          context: message.context,
+          observedEventOrigin: event.origin,
+        };
+        phase = 'ready';
+        record('child-ready-verified', childReady);
+        child.contentWindow.postMessage({
+          type: 'oneinch-android-sign-parent-autostart-v6',
+          sessionId: childReady.sessionId,
+          requestSha256: childReady.requestSha256,
+          experimentId,
+          deploymentId,
+          sessionCommitment,
+        }, childOrigin);
+        record('parent-autostart-authorized', { sessionId: childReady.sessionId, requestSha256: childReady.requestSha256 });
+        status.className = 'ok';
+        status.textContent = 'CROSS-ORIGIN CHILD VERIFIED — AUTOMATIC REQUEST AUTHORIZED';
+        return;
+      }
+      if (message.type === 'oneinch-android-sign-dispatch-ready-v6') {
+        if (phase !== 'armed' || !childReady) throw new Error('dispatch readiness arrived outside the armed phase');
+        if (event.source !== child.contentWindow || event.origin !== childOrigin) throw new Error('dispatch readiness source mismatch');
+        if (message.sessionId !== childReady.sessionId || message.requestSha256 !== childReady.requestSha256 || message.experimentId !== experimentId || message.deploymentId !== deploymentId || message.sessionCommitment !== sessionCommitment) throw new Error('dispatch readiness does not match the frozen fixture');
+        phase = 'requested';
+        record('child-dispatch-ready', { observedEventOrigin: event.origin, sessionId: message.sessionId, requestSha256: message.requestSha256 });
+        child.contentWindow.postMessage({
+          type: 'oneinch-android-sign-dispatch-now-v6',
+          sessionId: childReady.sessionId,
+          requestSha256: childReady.requestSha256,
+          experimentId,
+          deploymentId,
+          sessionCommitment,
+        }, childOrigin);
+        record('dispatch-command-sent', { sessionId: childReady.sessionId, requestSha256: childReady.requestSha256 });
+        status.textContent = 'REQUEST DISPATCH AUTHORIZED — VERIFY THE STOCK CONFIRMATION BEFORE APPROVING';
+        return;
+      }
+      if (message.type !== 'oneinch-android-sign-run-request-v6') return;
+      if (phase !== 'ready' || !childReady) throw new Error('child run requested outside the ready phase');
+      if (event.source !== child.contentWindow || event.origin !== childOrigin) throw new Error('run request source mismatch');
+      if (message.sessionId !== childReady.sessionId || message.requestSha256 !== childReady.requestSha256 || message.experimentId !== experimentId || message.deploymentId !== deploymentId || message.sessionCommitment !== sessionCommitment) throw new Error('run request does not match frozen fixture');
+      record('run-request-verified', { observedEventOrigin: event.origin, sessionId: message.sessionId, requestSha256: message.requestSha256 });
+      const callbacks = window.oneInchIOSProviderCallbacks;
+      if (!callbacks || typeof callbacks !== 'object') throw new Error('top-frame callback registry is unavailable');
+      callbacks[String(childReady.fixture.requestId)] = (error, result) => {
+        void captureResult(error, result);
+      };
+      record('top-callback-installed', { requestId: childReady.fixture.requestId });
+      phase = 'armed';
+      child.contentWindow.postMessage({
+        type: 'oneinch-android-sign-arm-v6',
+        sessionId: childReady.sessionId,
+        requestSha256: childReady.requestSha256,
+        experimentId,
+        deploymentId,
+        sessionCommitment,
+      }, childOrigin);
+      record('child-armed', { sessionId: childReady.sessionId, requestSha256: childReady.requestSha256 });
+      status.textContent = 'REQUEST ARMED — WAITING FOR CHILD DISPATCH';
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  window.addEventListener('message', event => {
+    void handleMessage(event);
+  });
+
+  copy.addEventListener('click', async () => {
+    if (!frozenEvidence) return;
+    try {
+      await navigator.clipboard.writeText(frozenEvidence);
+    } catch {
+      evidence.focus();
+      evidence.select();
+      if (!document.execCommand('copy')) {
+        status.className = 'bad';
+        status.textContent = 'COPY FAILED — USE THE TEXTAREA OR DOWNLOAD';
+        return;
+      }
+    }
+    status.className = 'ok';
+    status.textContent = `COPIED FROZEN EVIDENCE — SHA-256 ${frozenEvidenceSha256}`;
+  });
+
+  download.addEventListener('click', () => {
+    if (!frozenEvidence) return;
+    const url = URL.createObjectURL(new Blob([frozenEvidence], { type: 'application/json;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `android-sign-${experimentId}-framed.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5_000);
+  });
+
+  recover.addEventListener('click', () => {
+    let stored = null;
+    try { stored = localStorage.getItem(storageKey); } catch {}
+    if (!stored) return;
+    void exposeFrozenEvidence(stored);
+    status.className = 'ok';
+    status.textContent = 'RECOVERED LOCALLY STORED FROZEN EVIDENCE';
+  });
+
+  void (async () => {
+    try {
+      if (!isAllowedSecureUrl(new URL(location.href))) throw new Error('parent URL must use HTTPS outside localhost');
+      if (!childParameter) throw new Error('missing child URL');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(experimentId ?? '')) throw new Error('invalid experiment ID');
+      if (!/^[0-9a-f]{64}$/i.test(deploymentId ?? '')) throw new Error('invalid deployment ID');
+      if (!/^[0-9a-f]{64}$/i.test(sessionCommitment ?? '')) throw new Error('invalid session commitment');
+      if (autostart !== 'v6') throw new Error('invalid or missing autostart commitment');
+      const childUrl = new URL(childParameter);
+      if (!isAllowedSecureUrl(childUrl)) throw new Error('child URL must use HTTPS outside localhost');
+      if (childUrl.origin === location.origin) throw new Error('child and parent origins must differ');
+      if (childUrl.search || childUrl.hash) throw new Error('child base URL must not contain query or fragment');
+      if (!/^0x[0-9a-fA-F]{40}$/.test(owner ?? '') || !/^0x[0-9a-fA-F]{40}$/.test(recipient ?? '')) throw new Error('invalid owner or recipient');
+      if (owner.toLowerCase() === recipient.toLowerCase()) throw new Error('owner and recipient must differ');
+      documentIdentity = await probeDocumentIdentity();
+      childOrigin = childUrl.origin;
+      childUrl.searchParams.set('from', owner);
+      childUrl.searchParams.set('to', recipient);
+      childUrl.searchParams.set('parentOrigin', location.origin);
+      childUrl.searchParams.set('experiment', experimentId);
+      childUrl.searchParams.set('deployment', deploymentId);
+      childUrl.searchParams.set('session', sessionCommitment);
+      childUrl.searchParams.set('autostart', 'v6');
+      child.src = childUrl.href;
+      phase = 'waiting-child';
+      record('parent-ready', { harnessRelease: HARNESS_RELEASE, experimentId, deploymentId, sessionCommitment, childOrigin, childUrl: child.src, owner, recipient, documentIdentity });
+      try { recover.disabled = localStorage.getItem(storageKey) == null; } catch { recover.disabled = true; }
+      status.textContent = 'WAITING FOR CROSS-ORIGIN CHILD';
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  })();
+})();
+</script>
+</body>
+</html>
