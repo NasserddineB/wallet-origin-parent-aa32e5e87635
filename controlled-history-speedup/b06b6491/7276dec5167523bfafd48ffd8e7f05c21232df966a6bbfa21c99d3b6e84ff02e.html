@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Controlled wallet-context switch</title>
+<h1>Controlled wallet-context switch</h1>
+<p>This frozen page opens stock 1inch and selects controlled wallet B without supplying a transaction event identifier. It sends no transaction.</p>
+<dl>
+  <dt>Session</dt><dd id="session"></dd>
+  <dt>Target wallet B</dt><dd id="wallet"></dd>
+  <dt>Deep link</dt><dd id="link"></dd>
+</dl>
+<button id="open" type="button">Open stock 1inch with controlled wallet B</button>
+<button id="copy" type="button">Copy launcher evidence</button>
+<pre id="status">READY — capture this screen before opening 1inch</pre>
+<script>
+"use strict";
+const frozen = {"sessionId":"b06b6491-8f9a-4954-a270-f9b6422a1e6e","sessionCommitment":"f28d1d9e2cf478fe141e4e20f217bd796df0e4e3709227c6d758be8a3e7f1bab","targetWallet":"0x216ccc7ddfdd312c91d4f359fcb8746d75df42e8","deepLink":"oneinch://open/main/history/details?chain_id=8453&wallet=0x216ccc7ddfdd312c91d4f359fcb8746d75df42e8"};
+const evidence = {
+  schema: "history-speedup-controlled-launcher-evidence/v1",
+  sessionId: frozen.sessionId,
+  sessionCommitment: frozen.sessionCommitment,
+  targetWallet: frozen.targetWallet,
+  deepLink: frozen.deepLink,
+  eventIdPresent: new URL(frozen.deepLink).searchParams.has("event_id"),
+  pageUrl: location.href,
+  clickedAt: null,
+};
+if (evidence.eventIdPresent) throw new Error("controlled deep link unexpectedly contains event_id");
+document.getElementById("session").textContent = frozen.sessionId;
+document.getElementById("wallet").textContent = frozen.targetWallet;
+document.getElementById("link").textContent = frozen.deepLink;
+document.getElementById("open").addEventListener("click", () => {
+  evidence.clickedAt = new Date().toISOString();
+  sessionStorage.setItem(`history-speedup-launcher-${frozen.sessionId}`, JSON.stringify(evidence));
+  document.getElementById("status").textContent = `OPENING STOCK 1INCH — ${evidence.clickedAt}`;
+  location.href = frozen.deepLink;
+}, { once: true });
+document.getElementById("copy").addEventListener("click", async () => {
+  const stored = sessionStorage.getItem(`history-speedup-launcher-${frozen.sessionId}`);
+  await navigator.clipboard.writeText(stored || JSON.stringify(evidence, null, 2));
+  document.getElementById("status").textContent = "LAUNCHER EVIDENCE COPIED";
+});
+</script>
